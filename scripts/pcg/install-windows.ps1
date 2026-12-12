@@ -8,6 +8,10 @@ param(
     [string]$ResultFile
 )
 $ErrorActionPreference = 'Stop'
+if ($PSEdition -eq 'Desktop') {
+    $env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + $env:PSModulePath
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -Force
+}
 . (Join-Path $PSScriptRoot 'windows-common.ps1')
 if (-not [Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell to update the service.' }
 if (-not $ServiceRoot) { $ServiceRoot = Get-StreamServiceRoot }
@@ -70,11 +74,18 @@ function UpdateUserCopy {
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     if ($Elevated) { throw 'Administrator elevation was not granted.' }
-    if (-not $ResultFile) { $ResultFile = Join-Path $Package 'deployment-result.json' }
-    $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"'+$PSCommandPath+'"'),'-Package',('"'+$Package+'"'),'-ServiceRoot',('"'+$ServiceRoot+'"'),'-ResultFile',('"'+$ResultFile+'"'),'-Elevated')
-    $process = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -PassThru -Wait -ArgumentList $arguments
+    $launchRoot = Join-Path $UserPrefix 'deployments'
+    New-Item -ItemType Directory -Force -Path $launchRoot | Out-Null
+    if (-not $ResultFile) { $ResultFile = Join-Path $launchRoot ('sunshine-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff') + '.json') }
+    $bootstrap = Join-Path $launchRoot ('elevated-install-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff') + '.ps1')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'elevated-install.ps1') -Destination $bootstrap
+    $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"'+$bootstrap+'"'),'-Installer',('"'+$PSCommandPath+'"'),'-Package',('"'+$Package+'"'),'-ServiceRoot',('"'+$ServiceRoot+'"'),'-ResultFile',('"'+$ResultFile+'"'))
+    $nativePowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    Write-Output "Windows administrator prompt; deployment result: $ResultFile"
+    $process = Start-Process -FilePath $nativePowerShell -Verb RunAs -WindowStyle Hidden -PassThru -Wait -ArgumentList $arguments
     if (Test-Path -LiteralPath $ResultFile) { Get-Content -LiteralPath $ResultFile }
-    if ($process.ExitCode -ne 0) { throw "Sunshine update failed (exit $($process.ExitCode)). See $ResultFile" }
+    if ($null -ne $process.ExitCode -and $process.ExitCode -ne 0) { throw "Sunshine update failed (exit $($process.ExitCode)). See $ResultFile" }
+    if (-not (Test-Path -LiteralPath $ResultFile) -or -not (Get-Content -LiteralPath $ResultFile -Raw | ConvertFrom-Json).success) { throw "Sunshine update did not report success. See $ResultFile" }
     UpdateUserCopy
     return
 }
@@ -107,7 +118,8 @@ function StartAndCheck {
     do {
         try {
             $response = Invoke-WebRequest -UseBasicParsing -Uri "http://${address}:${port}/serverinfo" -TimeoutSec 2
-            if ($response.Content -match '<pcg_router>1</pcg_router>') { return }
+            $content = if ($response.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($response.Content) } else { [string]$response.Content }
+            if ($content -match '<pcg_router>1</pcg_router>') { return }
         } catch { }
         Start-Sleep -Milliseconds 250
     } while ((Get-Date) -lt $deadline)
@@ -147,6 +159,14 @@ try {
     AssertPairing $pairing
     StartAndCheck
     AssertPairing $pairing
+    try {
+        $filters = Get-NetFirewallApplicationFilter -Program (Join-Path $target 'sunshine.exe') -PolicyStore ActiveStore
+        $rules = @($filters | Get-NetFirewallRule | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' })
+        $result['firewall'] = @($rules | ForEach-Object {
+            $interfaces = $_ | Get-NetFirewallInterfaceFilter
+            [ordered]@{ name=$_.DisplayName; action=$_.Action.ToString(); profile=$_.Profile.ToString(); interfaces=$interfaces.InterfaceAlias }
+        })
+    } catch { $result['firewall_check_error'] = $_.Exception.Message }
     $result.success = $true; $result.pairing_preserved = $true
 } catch {
     $result.error = $_.Exception.Message

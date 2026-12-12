@@ -62,6 +62,14 @@ Failure restores the previous service files/configuration. Administrator access
 is requested through Windows UAC for the actual service update. First-time
 service registration and pairing use the PCG host setup workflow.
 
+The elevated launcher uses native 64-bit Windows PowerShell and records startup
+errors even if the source checkout cannot be opened. For updates requiring UAC,
+the result path is printed under `%LOCALAPPDATA%/ParsecStream/deployments/`.
+Inspect the JSON and its adjacent `.error.txt` file after a failure. The parent
+requires an explicit success result before reporting completion. Successful
+service updates also report the active inbound firewall rules for that executable;
+the updater does not alter firewall rules.
+
 ## Options
 
 ```powershell

@@ -9,6 +9,8 @@ param(
     [string]$DependencyCache,
     [string]$Package,
     [string]$ServiceRoot,
+    [string]$ResultFile,
+    [string]$UserPrefix,
     [string]$TestFilter = 'Input*:Config*:CryptoTest.*:ClientAuthorizationTest.*:PairingHttpHandlerTest.*:ControlPacketTests.*:StreamControlTests.*:ConfiguredGamepads/VirtualHidInputTest.*'
 )
 $ErrorActionPreference = 'Stop'
@@ -91,6 +93,8 @@ switch ($Action) {
         }
         $parameters = @{ Package=$Package; Plan=($Action -eq 'install-plan') }
         if ($ServiceRoot) { $parameters.ServiceRoot=$ServiceRoot }
+        if ($ResultFile) { $parameters.ResultFile=$ResultFile }
+        if ($UserPrefix) { $parameters.UserPrefix=$UserPrefix }
         & (Join-Path $PSScriptRoot 'install-windows.ps1') @parameters
     }
 }
