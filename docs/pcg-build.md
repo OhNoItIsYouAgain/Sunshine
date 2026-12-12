@@ -91,3 +91,17 @@ service-tool replacements from the payload. Backup directories under the
 registered ParsecStream installation permit administrators and SYSTEM only.
 Updating Sunshine restarts the service once; controller-source transfer during
 normal play does not restart the stream.
+
+## Controller vibration
+
+With `pcg_router = enabled`, controller motor feedback travels from the host
+router over the local duplex pipe and into Sunshine's normal Moonlight feedback
+queue. No Moonlight protocol change is required. Each message addresses the
+paired client's local controller, with ordering and input watermarks to reject
+stale commands after reconnect or physical replacement. Motors stop on stream
+reset, router disconnection, or 300 ms without a feedback refresh.
+
+Update the PCG host worker with Sunshine so it understands the feedback capability
+in PCI1 byte 136 and returns PCF1 messages. Older write-only adapters remain usable
+with the updated host worker for input only. The build's default regression
+selection includes the PCG feedback decoder, routing and stream mailbox tests.

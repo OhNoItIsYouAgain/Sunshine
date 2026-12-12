@@ -11,7 +11,7 @@ param(
     [string]$ServiceRoot,
     [string]$ResultFile,
     [string]$UserPrefix,
-    [string]$TestFilter = 'Input*:Config*:CryptoTest.*:ClientAuthorizationTest.*:PairingHttpHandlerTest.*:ControlPacketTests.*:StreamControlTests.*:ConfiguredGamepads/VirtualHidInputTest.*'
+    [string]$TestFilter = 'Input*:PcgControllerFeedback.*:Config*:CryptoTest.*:ClientAuthorizationTest.*:PairingHttpHandlerTest.*:ControlPacketTests.*:StreamControlTests.*:ConfiguredGamepads/VirtualHidInputTest.*'
 )
 $ErrorActionPreference = 'Stop'
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {

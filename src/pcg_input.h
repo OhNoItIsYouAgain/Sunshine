@@ -14,8 +14,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <thread>
 
@@ -25,6 +28,50 @@
 #endif
 
 namespace pcg {
+  /** @brief Router feedback addressed to one paired client's local controller. */
+  struct feedback_t {
+    std::string device;  ///< Paired-client digest, never a game-visible slot.
+    std::uint8_t pad {};  ///< Zero-based physical controller number.
+    std::uint64_t sequence {}, input_sequence {};  ///< Feedback ordering and originating input watermark.
+    std::uint16_t low {}, high {};  ///< Full-range low and high frequency motor intensities.
+  };
+
+  /** @brief Decode bounded PCF1 feedback. @param bytes Local message. @return Validated command, if any. */
+  inline std::optional<feedback_t> decode_feedback(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() != 160 || !std::equal(bytes.begin(), bytes.begin() + 4, "PCF1") || bytes[4] != 1 || bytes[5] != 2 || bytes[6] > 7 || bytes[7]) {
+      return {};
+    }
+    auto number = [&](std::size_t offset, std::size_t size) {
+      std::uint64_t value = 0;
+      for (std::size_t i = 0; i < size; ++i) {
+        value |= std::uint64_t(bytes[offset + i]) << (i * 8);
+      }
+      return value;
+    };
+    feedback_t result;
+    result.pad = bytes[6];
+    result.sequence = number(8, 8);
+    result.input_sequence = number(88, 8);
+    result.low = std::uint16_t(number(80, 2));
+    result.high = std::uint16_t(number(82, 2));
+    if (!result.sequence || !result.input_sequence) {
+      return {};
+    }
+    for (std::size_t i = 16; i < 80; ++i) {
+      const auto c = char(bytes[i]);
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+        return {};
+      }
+      result.device += c;
+    }
+    for (std::size_t i = 84; i < bytes.size(); ++i) {
+      if ((i < 88 || i >= 96) && bytes[i]) {
+        return {};
+      }
+    }
+    return result;
+  }
+
   /** @brief One complete controller snapshot, including physical presence. */
   struct snapshot_t {
     std::string device;  ///< SHA256 of the paired client's certificate identity.
@@ -85,6 +132,7 @@ namespace pcg {
       put(offset + 2, state.touches[i].x, 2);
       put(offset + 4, state.touches[i].y, 2);
     }
+    bytes[136] = 1;  // This adapter can drain PCF1 feedback on the duplex pipe.
     return bytes;
   }
 
@@ -129,6 +177,53 @@ namespace pcg {
   /** @brief Single bounded pipe writer shared by all authenticated streaming clients. */
   class broker_t {
   public:
+    /** @brief A nonblocking delivery into the stream's standard Moonlight feedback queue. */
+    using feedback_sink_t = std::function<void(int, std::uint16_t, std::uint16_t)>;
+
+    /** @brief Bind or resume a stream. @param device Client digest. @param sink Current stream queue callback. */
+    void bind_feedback(const std::string &device, feedback_sink_t sink) {
+      std::lock_guard lock(mutex_);
+      if (!feedback_.contains(device) && feedback_.size() >= 64) {
+        return;
+      }
+      auto &binding = feedback_[device];
+      stop_feedback(binding);
+      binding = {};
+      binding.sink = std::move(sink);
+      binding.minimum_inputs.fill(sequence_ + 1);
+    }
+
+    /** @brief Deliver validated feedback only to the current stream incarnation.
+     * @param command Router command. @return Whether the target and watermarks were accepted.
+     */
+    bool feedback(const feedback_t &command) {
+      std::lock_guard lock(mutex_);
+      auto binding = feedback_.find(command.device);
+      auto source = sources_.find(command.device + ":" + std::to_string(command.pad));
+      if (command.pad >= 8 || binding == feedback_.end() || !binding->second.sink || source == sources_.end() || !source->second.present || command.input_sequence < binding->second.minimum_inputs[command.pad] || command.input_sequence > sent_sequences_[source->first] || command.sequence <= binding->second.sequences[command.pad]) {
+        return false;
+      }
+      auto &target = binding->second;
+      target.sequences[command.pad] = command.sequence;
+      target.sink(command.pad, command.low, command.high);
+      target.active[command.pad] = command.low || command.high;
+      target.updated[command.pad] = std::chrono::steady_clock::now();
+      return true;
+    }
+
+    /** @brief Stop motors after lost router feedback. @param now Current monotonic time. */
+    void expire_feedback(std::chrono::steady_clock::time_point now) {
+      std::lock_guard lock(mutex_);
+      for (auto &[device, binding] : feedback_) {
+        for (int pad = 0; pad < 8; ++pad) {
+          if (binding.active[pad] && now - binding.updated[pad] >= std::chrono::milliseconds(300)) {
+            binding.sink(pad, 0, 0);
+            binding.active[pad] = false;
+          }
+        }
+      }
+    }
+
     /** @brief Start the local pipe writer. */
     broker_t():
         worker_([this] {
@@ -161,7 +256,21 @@ namespace pcg {
       auto &state = sources_[key];
       state.device = device;
       state.pad = std::uint8_t(pad);
+      const auto was_present = state.present;
       update(state);
+      if (state.present != was_present) {
+        auto binding = feedback_.find(device);
+        if (binding != feedback_.end()) {
+          binding->second.minimum_inputs[pad] = sequence_ + 1;
+        }
+      }
+      if (!state.present) {
+        auto binding = feedback_.find(device);
+        if (binding != feedback_.end() && binding->second.active[pad]) {
+          binding->second.sink(pad, 0, 0);
+          binding->second.active[pad] = false;
+        }
+      }
       dirty_ = true;
       ready_.notify_all();
     }
@@ -172,6 +281,10 @@ namespace pcg {
      */
     void disconnect(const std::string &device) {
       std::lock_guard lock(mutex_);
+      if (auto binding = feedback_.find(device); binding != feedback_.end()) {
+        stop_feedback(binding->second);
+        feedback_.erase(binding);
+      }
       for (auto &[key, state] : sources_) {
         if (state.device == device) {
           state.present = false;
@@ -194,6 +307,12 @@ namespace pcg {
       std::lock_guard lock(mutex_);
       return sources_;
     }
+
+    /** @brief Record a sent snapshot without pipe I/O. @param device Digest. @param pad Controller. @return Input watermark. */
+    std::uint64_t sent_for_test(const std::string &device, int pad) {
+      std::lock_guard lock(mutex_);
+      return sent_sequences_[device + ":" + std::to_string(pad)] = ++sequence_;
+    }
 #endif
 
   private:
@@ -202,25 +321,102 @@ namespace pcg {
     std::map<std::string, snapshot_t> sources_;  ///< Bounded input-source cache.
     std::atomic<bool> stopping_ {};  ///< Shutdown request.
     bool dirty_ {};  ///< A source changed since the previous send.
+
+    /** @brief One active stream's feedback binding and watchdog state. */
+    struct feedback_binding_t {
+      feedback_sink_t sink;  ///< Raises standard Sunshine feedback messages without transport I/O.
+      std::array<std::uint64_t, 8> minimum_inputs {};  ///< Rejects commands queued before bind/resume or physical replacement.
+      std::array<std::uint64_t, 8> sequences {};  ///< Last accepted feedback sequence for each local controller.
+      std::array<bool, 8> active {};  ///< Motors requiring an explicit stop on disconnect.
+      std::array<std::chrono::steady_clock::time_point, 8> updated {};  ///< Last router refresh.
+    };
+
+    std::map<std::string, feedback_binding_t> feedback_;  ///< Current stream queues, bounded to 64 clients.
+    std::map<std::string, std::uint64_t> sent_sequences_;  ///< Latest input watermark sent for each source.
+    std::uint64_t sequence_ {};  ///< Monotonic input ordering across pipe reconnects.
     std::thread worker_;  ///< Owns pipe I/O; never the video or input thread.
+
+    /** @brief Stop every active controller on one stream. @param binding Stream binding, mutex held. */
+    static void stop_feedback(feedback_binding_t &binding) {
+      for (int pad = 0; pad < 8; ++pad) {
+        if (binding.active[pad] && binding.sink) {
+          binding.sink(pad, 0, 0);
+        }
+        binding.active[pad] = false;
+      }
+    }
+
+    /** @brief Stop all motors after a pipe failure or shutdown. */
+    void stop_all_feedback() {
+      std::lock_guard lock(mutex_);
+      for (auto &[device, binding] : feedback_) {
+        stop_feedback(binding);
+        binding.sequences = {};
+        binding.minimum_inputs.fill(sequence_ + 1);
+      }
+    }
 
     /** @brief Write snapshots and 100 ms liveness heartbeats over a local-only named pipe. */
     void run() {
 #ifdef _WIN32
+  #ifdef SUNSHINE_TESTS
+      // Unit tests exercise queues directly; only explicit pipe fixtures use I/O.
+      if (!_wgetenv(L"PCG_INPUT_PIPE")) {
+        return;
+      }
+  #endif
       HANDLE pipe = INVALID_HANDLE_VALUE;
-      std::uint64_t sequence = 0;
+      auto last_send = std::chrono::steady_clock::time_point {};
       while (!stopping_) {
+        expire_feedback(std::chrono::steady_clock::now());
         std::map<std::string, snapshot_t> states;
         {
           std::unique_lock lock(mutex_);
-          ready_.wait_for(lock, std::chrono::milliseconds(100), [&] {
+          ready_.wait_for(lock, std::chrono::milliseconds(5), [&] {
             return dirty_ || stopping_;
           });
           if (stopping_) {
             break;
           }
-          states = sources_;
-          dirty_ = false;
+          if (dirty_ || std::chrono::steady_clock::now() - last_send >= std::chrono::milliseconds(100)) {
+            states = sources_;
+            dirty_ = false;
+            last_send = std::chrono::steady_clock::now();
+          }
+        }
+        if (pipe != INVALID_HANDLE_VALUE) {
+          DWORD available {};
+          bool connected = PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) != 0;
+          for (int n = 0; connected && available && n < 128; ++n) {
+            std::array<std::uint8_t, 160> bytes {};
+            OVERLAPPED operation {};
+            operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            DWORD read {};
+            bool done = operation.hEvent && ReadFile(pipe, bytes.data(), DWORD(bytes.size()), &read, &operation);
+            if (!done && operation.hEvent && GetLastError() == ERROR_IO_PENDING) {
+              if (WaitForSingleObject(operation.hEvent, 100) == WAIT_OBJECT_0) {
+                done = GetOverlappedResult(pipe, &operation, &read, FALSE);
+              } else {
+                CancelIoEx(pipe, &operation);
+                WaitForSingleObject(operation.hEvent, INFINITE);
+              }
+            }
+            if (operation.hEvent) {
+              CloseHandle(operation.hEvent);
+            }
+            auto command = done && read == bytes.size() ? decode_feedback(bytes) : std::nullopt;
+            if (!command) {
+              connected = false;
+              break;
+            }
+            feedback(*command);
+            connected = PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) != 0;
+          }
+          if (!connected) {
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+            stop_all_feedback();
+          }
         }
         if (states.empty()) {
           continue;
@@ -233,14 +429,24 @@ namespace pcg {
           if (!std::wstring(name).starts_with(L"\\\\.\\pipe\\PrivateCloudGaming-")) {
             return;
           }
-          pipe = CreateFileW(name, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+          pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
           if (pipe == INVALID_HANDLE_VALUE) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+          }
+          DWORD mode = PIPE_READMODE_MESSAGE;
+          if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) {
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
             continue;
           }
         }
         for (const auto &[id, state] : states) {
-          auto bytes = encode(state, ++sequence);
+          std::uint64_t sequence;
+          {
+            std::lock_guard lock(mutex_);
+            sequence = sent_sequences_[id] = ++sequence_;
+          }
+          auto bytes = encode(state, sequence);
           OVERLAPPED operation {};
           operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
           DWORD written = 0;
@@ -259,6 +465,7 @@ namespace pcg {
           if (!done || written != bytes.size()) {
             CloseHandle(pipe);
             pipe = INVALID_HANDLE_VALUE;
+            stop_all_feedback();
             break;
           }
         }
@@ -266,6 +473,7 @@ namespace pcg {
       if (pipe != INVALID_HANDLE_VALUE) {
         CloseHandle(pipe);
       }
+      stop_all_feedback();
 #endif
     }
   };
@@ -277,7 +485,12 @@ namespace pcg {
     explicit client_t(std::string identity):
         identity_(std::move(identity)) {}
 
-    /** @brief Destroy the client after the input owner has called reset(). */
+    /** @brief Bind the current stream mailbox. @param sink Standard feedback queue callback. */
+    void set_feedback(broker_t::feedback_sink_t sink) {
+      broker_t::instance().bind_feedback(identity_, std::move(sink));
+    }
+
+    /** @brief Destroy after the input owner calls reset(), before broker shutdown. */
     ~client_t() = default;
 
     /** @brief Release this client's input on transport disconnect. */

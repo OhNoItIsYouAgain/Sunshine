@@ -12,7 +12,7 @@ VERSION ?=
 DEPENDENCY_CACHE ?=
 PACKAGE ?=
 SERVICE_ROOT ?=
-TEST_FILTER ?= Input*:Config*:CryptoTest.*:ClientAuthorizationTest.*:PairingHttpHandlerTest.*:ControlPacketTests.*:StreamControlTests.*:ConfiguredGamepads/VirtualHidInputTest.*
+TEST_FILTER ?= Input*:PcgControllerFeedback.*:Config*:CryptoTest.*:ClientAuthorizationTest.*:PairingHttpHandlerTest.*:ControlPacketTests.*:StreamControlTests.*:ConfiguredGamepads/VirtualHidInputTest.*
 
 ifeq ($(OS),Windows_NT)
 SHELL := cmd.exe

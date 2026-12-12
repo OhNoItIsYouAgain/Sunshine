@@ -443,6 +443,11 @@ namespace input {
   void rebind_input(const std::shared_ptr<input_t> &input, const safe::mail_t &mail) {
     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+    if (input->pcg_client) {
+      input->pcg_client->set_feedback([queue = input->feedback_queue](int pad, std::uint16_t low, std::uint16_t high) {
+        queue->raise(platf::gamepad_feedback_msg_t::make_rumble(std::uint16_t(pad), low, high));
+      });
+    }
 
     for (int client_index = 0; client_index < input->gamepads.size(); ++client_index) {
       auto &gamepad = input->gamepads[client_index];
@@ -2569,6 +2574,9 @@ namespace input {
             identity += hex[byte & 15];
           }
           input->pcg_client = std::make_unique<pcg::client_t>(identity);
+          input->pcg_client->set_feedback([queue = input->feedback_queue](int pad, std::uint16_t low, std::uint16_t high) {
+            queue->raise(platf::gamepad_feedback_msg_t::make_rumble(std::uint16_t(pad), low, high));
+          });
           BOOST_LOG(info) << "Private Cloud Gaming controller router enabled for client " << identity;
         }
 #endif

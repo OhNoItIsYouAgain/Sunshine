@@ -1082,6 +1082,140 @@ TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMoni
   EXPECT_EQ(client.pen->submit_count(), pen_count);
 }
 #ifdef _WIN32
+TEST(PcgControllerFeedback, ValidatesWireOrderingTargetsResumeAndWatchdog) {
+  pcg::broker_t broker;
+  const std::string device(64, 'b');
+  std::array<std::pair<std::uint16_t, std::uint16_t>, 8> motors {};
+  int calls = 0;
+  const auto bind = [&] {
+    broker.bind_feedback(device, [&](int pad, std::uint16_t low, std::uint16_t high) {
+      motors.at(pad) = {low, high};
+      ++calls;
+    });
+  };
+  bind();
+  for (int pad = 0; pad < 8; ++pad) {
+    broker.update(device, pad, [](auto &state) {
+      state.present = true;
+    });
+    pcg::feedback_t command {device, std::uint8_t(pad), std::uint64_t(pad + 1), broker.sent_for_test(device, pad), std::uint16_t(1000 + pad), std::uint16_t(2000 + pad)};
+    ASSERT_TRUE(broker.feedback(command));
+    EXPECT_EQ(motors[pad].first, 1000 + pad);
+    EXPECT_EQ(motors[pad].second, 2000 + pad);
+    EXPECT_FALSE(broker.feedback(command));
+  }
+  EXPECT_EQ(calls, 8);
+  pcg::feedback_t command {device, 7, 9, broker.sent_for_test(device, 7), 0x1234, 0xffff};
+  std::array<std::uint8_t, 160> bytes {};
+  std::copy_n("PCF1", 4, bytes.begin());
+  bytes[4] = 1;
+  bytes[5] = 2;
+  bytes[6] = 7;
+  std::copy(device.begin(), device.end(), bytes.begin() + 16);
+  const auto put = [&](std::size_t offset, std::uint64_t value, int size) {
+    for (int i = 0; i < size; ++i) {
+      bytes[offset + i] = std::uint8_t(value >> (i * 8));
+    }
+  };
+  put(8, command.sequence, 8);
+  put(80, command.low, 2);
+  put(82, command.high, 2);
+  put(88, command.input_sequence, 8);
+  const auto decoded = pcg::decode_feedback(bytes);
+  ASSERT_TRUE(decoded);
+  EXPECT_EQ(decoded->device, device);
+  EXPECT_EQ(decoded->low, 0x1234);
+  EXPECT_EQ(decoded->high, 0xffff);
+  ASSERT_TRUE(broker.feedback(*decoded));
+  for (const auto offset : {0, 4, 5, 6, 7, 16, 84, 96, 159}) {
+    auto invalid = bytes;
+    invalid[offset] = 255;
+    EXPECT_FALSE(pcg::decode_feedback(invalid));
+  }
+  for (std::size_t size = 0; size < bytes.size(); ++size) {
+    EXPECT_FALSE(pcg::decode_feedback(std::span(bytes).first(size)));
+  }
+  auto wrong = command;
+  wrong.device = std::string(64, 'c');
+  EXPECT_FALSE(broker.feedback(wrong));
+  wrong = command;
+  wrong.pad = 8;
+  EXPECT_FALSE(broker.feedback(wrong));
+  wrong = command;
+  ++wrong.sequence;
+  wrong.input_sequence += 100;
+  EXPECT_FALSE(broker.feedback(wrong));
+  broker.expire_feedback(std::chrono::steady_clock::now() + std::chrono::milliseconds(301));
+  for (const auto &value : motors) {
+    EXPECT_EQ(value.first, 0);
+    EXPECT_EQ(value.second, 0);
+  }
+  ++command.sequence;
+  ASSERT_TRUE(broker.feedback(command));
+  broker.update(device, 7, [](auto &state) {
+    state.present = false;
+  });
+  EXPECT_EQ(motors[7].first, 0);
+  ++command.sequence;
+  EXPECT_FALSE(broker.feedback(command));
+  broker.update(device, 7, [](auto &state) {
+    state.present = true;
+  });
+  EXPECT_FALSE(broker.feedback(command));  // A new physical controller cannot inherit delayed commands.
+  bind();
+  EXPECT_FALSE(broker.feedback(command));  // Delayed feedback cannot cross a stream resume.
+  command.input_sequence = broker.sent_for_test(device, 7);
+  ASSERT_TRUE(broker.feedback(command));
+  broker.disconnect(device);
+  EXPECT_EQ(motors[7].first, 0);
+  ++command.sequence;
+  EXPECT_FALSE(broker.feedback(command));
+}
+
+TEST_F(InputGamepadSessionTest, PcgRouterReturnsRumbleThroughCurrentMoonlightMailbox) {
+  config::input.pcg_router = true;
+  input::testing::set_input_task_sink([](auto) {
+  });
+  const std::string certificate = "pcg-feedback-test-certificate";
+  auto mailbox = std::make_shared<safe::mail_raw_t>();
+  auto stream_input = input::alloc(mailbox, certificate);
+  const auto hash = crypto::hash(certificate);
+  std::string device;
+  constexpr char hex[] = "0123456789abcdef";
+  for (const auto byte : hash) {
+    device += hex[byte >> 4];
+    device += hex[byte & 15];
+  }
+  auto &broker = pcg::broker_t::instance();
+  broker.update(device, 7, [](auto &state) {
+    state.present = true;
+  });
+  pcg::feedback_t command {device, 7, 1, broker.sent_for_test(device, 7), 1234, 5678};
+  auto queue = mailbox->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+  ASSERT_TRUE(broker.feedback(command));
+  auto message = queue->pop(std::chrono::milliseconds(0));
+  ASSERT_TRUE(message);
+  EXPECT_EQ(message->type, platf::gamepad_feedback_e::rumble);
+  EXPECT_EQ(message->id, 7);
+  EXPECT_EQ(message->data.rumble.lowfreq, 1234);
+  EXPECT_EQ(message->data.rumble.highfreq, 5678);
+  auto resumed_mail = std::make_shared<safe::mail_raw_t>();
+  auto resumed = input::alloc(resumed_mail, certificate);
+  EXPECT_EQ(resumed, stream_input);
+  input::testing::process_queued_messages(resumed);
+  ++command.sequence;
+  EXPECT_FALSE(broker.feedback(command));
+  command.input_sequence = broker.sent_for_test(device, 7);
+  ASSERT_TRUE(broker.feedback(command));
+  auto resumed_queue = resumed_mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+  message = resumed_queue->pop(std::chrono::milliseconds(0));
+  ASSERT_TRUE(message);
+  EXPECT_EQ(message->id, 7);
+  EXPECT_EQ(message->data.rumble.lowfreq, 1234);
+  input::reset(resumed);
+  EXPECT_FALSE(broker.feedback(command));
+}
+
 TEST_F(InputGamepadSessionTest, PcgRouterForwardsEightSourcesAndPhysicalDisconnectWithoutNativePads) {
   config::input.pcg_router = true;
   input::testing::set_input_task_sink([](auto) {
