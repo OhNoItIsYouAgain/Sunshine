@@ -3,6 +3,10 @@ Sunshine binaries are built using [CMake](https://cmake.org) and requires `cmake
 
 ## Building Locally
 
+For this fork's Windows controller-router build, `make build`, `make test`,
+`make package` and `make install` wrap CMake/Ninja and the pairing-preserving
+update scripts. See [PCG Windows build and installation](pcg-build.md).
+
 ### Compiler
 It is recommended to use one of the following compilers:
 
