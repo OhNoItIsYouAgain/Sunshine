@@ -14,7 +14,6 @@ function Get-StreamServiceRoot {
     return $root
 }
 
-# SPDX-License-Identifier: GPL-3.0-only
 # Sets one `name = value` line in a sunshine.conf, keeping every other line and comment.
 # Returns $true when the file changed, so the caller can report it.
 function Set-SunshineOption([string]$ConfPath,[string]$Name,[string]$Value) {
@@ -32,4 +31,3 @@ function Set-SunshineOption([string]$ConfPath,[string]$Name,[string]$Value) {
     if ($changed) { [IO.File]::WriteAllLines($ConfPath,[string[]]$lines,(New-Object Text.UTF8Encoding($false))) }
     return $changed
 }
-
