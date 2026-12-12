@@ -30,9 +30,11 @@ extern "C" {
 
 // local includes
 #include "config.h"
+#include "crypto.h"
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
+#include "pcg_input.h"
 #include "platform/common.h"
 #include "platform/virtualhid_input.h"
 #include "thread_pool.h"
@@ -323,6 +325,7 @@ namespace input {
     modifier_state_t alt_keys;  ///< Client Alt keys contributing to the aggregate Alt flag.
 
     std::vector<gamepad_t> gamepads {MAX_GAMEPADS};  ///< Virtual gamepad slots tracked for the stream.
+    std::unique_ptr<pcg::client_t> pcg_client;  ///< Optional controller router client, bound to the paired certificate.
     std::unique_ptr<platf::client_input_t> client_context {platf::allocate_client_input_context(platf_input)};  ///< Client context.
 
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event;  ///< Touch port event.
@@ -402,6 +405,9 @@ namespace input {
    * @param input Retained input session whose gamepads should be destroyed.
    */
   void destroy_gamepads(const std::shared_ptr<input_t> &input) {
+    if (input->pcg_client) {
+      input->pcg_client->reset();
+    }
     for (auto &gamepad : input->gamepads) {
       if (gamepad.back_timeout_id) {
         task_pool.cancel(gamepad.back_timeout_id);
@@ -457,13 +463,13 @@ namespace input {
    * @return 0 if no shortcut applied, > 0 if shortcut applied.
    */
   inline int apply_shortcut(short keyCode) {
-    constexpr auto VK_F1 = 0x70;
-    constexpr auto VK_F13 = 0x7C;
+    constexpr auto shortcut_f1 = 0x70;
+    constexpr auto shortcut_f13 = 0x7C;
 
     BOOST_LOG(debug) << "Apply Shortcut: 0x"sv << util::hex((std::uint8_t) keyCode).to_string_view();
 
-    if (keyCode >= VK_F1 && keyCode <= VK_F13) {
-      mail::man->event<int>(mail::switch_display)->raise(keyCode - VK_F1);
+    if (keyCode >= shortcut_f1 && keyCode <= shortcut_f13) {
+      mail::man->event<int>(mail::switch_display)->raise(keyCode - shortcut_f1);
       return 1;
     }
 
@@ -1408,6 +1414,19 @@ namespace input {
     }
 
     auto &gamepad = input->gamepads[client_index];
+    if (input->pcg_client) {
+      if (client_index >= 8) {
+        return -1;
+      }
+      input->pcg_client->presence(client_index, true);
+      if (arrival.capabilities & LI_CCAP_ACCEL) {
+        input->feedback_queue->raise(platf::gamepad_feedback_msg_t::make_motion_event_state(std::uint16_t(client_index), LI_MOTION_TYPE_ACCEL, 100));
+      }
+      if (arrival.capabilities & LI_CCAP_GYRO) {
+        input->feedback_queue->raise(platf::gamepad_feedback_msg_t::make_motion_event_state(std::uint16_t(client_index), LI_MOTION_TYPE_GYRO, 100));
+      }
+      return client_index;
+    }
     if (gamepad.id >= 0) {
       // Resume-time motion requests can arrive before the client assigns this
       // controller slot. Replay them after its arrival, without recreating the
@@ -1603,6 +1622,10 @@ namespace input {
       return;
     }
 
+    if (input->pcg_client) {
+      input->pcg_client->touch(packet->controllerNumber, packet->eventType, util::endian::little(packet->pointerId), from_clamped_netfloat(packet->x, 0.0F, 1.0F), from_clamped_netfloat(packet->y, 0.0F, 1.0F));
+      return;
+    }
     auto &gamepad = input->gamepads[packet->controllerNumber];
     if (gamepad.id < 0) {
       BOOST_LOG(warning) << "ControllerNumber ["sv << packet->controllerNumber << "] not allocated"sv;
@@ -1636,6 +1659,10 @@ namespace input {
       return;
     }
 
+    if (input->pcg_client) {
+      input->pcg_client->motion(packet->controllerNumber, packet->motionType, from_netfloat(packet->x), from_netfloat(packet->y), from_netfloat(packet->z));
+      return;
+    }
     auto &gamepad = input->gamepads[packet->controllerNumber];
     if (gamepad.id < 0) {
       BOOST_LOG(warning) << "ControllerNumber ["sv << packet->controllerNumber << "] not allocated"sv;
@@ -1700,6 +1727,14 @@ namespace input {
       return;
     }
 
+    if (input->pcg_client) {
+      const auto flags = std::uint32_t(std::uint16_t(packet->buttonFlags)) | (std::uint32_t(std::uint16_t(packet->buttonFlags2)) << 16);
+      for (int pad = 0; pad < 8; ++pad) {
+        input->pcg_client->presence(pad, (std::uint16_t(packet->activeGamepadMask) & (1U << pad)) != 0);
+      }
+      input->pcg_client->controls(packet->controllerNumber, (packet->activeGamepadMask & (1 << packet->controllerNumber)) != 0, flags, packet->leftTrigger, packet->rightTrigger, packet->leftStickX, packet->leftStickY, packet->rightStickX, packet->rightStickY);
+      return;
+    }
     auto &gamepad = input->gamepads[packet->controllerNumber];
 
     if (!(packet->activeGamepadMask & (1 << packet->controllerNumber))) {
@@ -2374,6 +2409,9 @@ namespace input {
    * @param input Retained stream input state to neutralize.
    */
   void reset_gamepads(const std::shared_ptr<input_t> &input) {
+    if (input->pcg_client) {
+      input->pcg_client->reset();
+    }
     for (int client_index = 0; client_index < input->gamepads.size(); ++client_index) {
       auto &gamepad = input->gamepads[client_index];
       if (gamepad.back_timeout_id) {
@@ -2411,7 +2449,9 @@ namespace input {
     task_pool.cancel(input->mouse_left_button_timeout);
 
     // Ensure input is synchronous, by using the task_pool
-    task_pool.push(reset_input_state, input);
+    dispatch_input_task([input]() {
+      reset_input_state(input);
+    });
   }
 
   void terminate_gamepads() {
@@ -2519,6 +2559,19 @@ namespace input {
           mail->event<input::touch_port_t>(mail::touch_port),
           mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback)
         );
+#ifdef _WIN32
+        if (config::input.pcg_router) {
+          auto digest = crypto::hash(session_id);
+          std::string identity;
+          constexpr char hex[] = "0123456789abcdef";
+          for (auto byte : digest) {
+            identity += hex[byte >> 4];
+            identity += hex[byte & 15];
+          }
+          input->pcg_client = std::make_unique<pcg::client_t>(identity);
+          BOOST_LOG(info) << "Private Cloud Gaming controller router enabled for client " << identity;
+        }
+#endif
         state.inputs.try_emplace(std::move(session_id), input);
       }
     }

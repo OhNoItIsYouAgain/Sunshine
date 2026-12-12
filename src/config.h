@@ -323,6 +323,7 @@ namespace config {
 
     bool high_resolution_scrolling;  ///< Enable high-resolution mouse-wheel events.
     bool native_pen_touch;  ///< Enable native pen and touch injection.
+    bool pcg_router = false;  ///< Forward controller input to the local Private Cloud Gaming host.
   };
 
   namespace flag {

@@ -123,6 +123,14 @@ watch(
               default="true"
     ></Checkbox>
 
+    <Checkbox class="mb-3"
+              v-if="platform === 'windows'"
+              id="pcg_router"
+              locale-prefix="config"
+              v-model="config.pcg_router"
+              default="false"
+    ></Checkbox>
+
     <!-- Virtual gamepad backend policy -->
     <div class="mb-3" v-if="platform === 'windows' || platform === 'macos'">
       <label for="gamepad_driver" class="form-label">{{ $t('config.gamepad_driver') }}</label>

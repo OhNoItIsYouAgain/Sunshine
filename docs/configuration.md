@@ -325,6 +325,24 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### pcg_router
+
+<table>
+    <tr><td>Description</td><td colspan="2">
+        Windows only: forward decoded controller input from authenticated Moonlight clients to the
+        local Private Cloud Gaming host router instead of creating Sunshine-owned virtual controllers.
+        The router selects one live source per player and retains one virtual DS4 per slot, up to eight.
+        Configure source assignments and priorities in the PCG controller tray. Both input channels
+        may remain connected during a stream. The PCG host worker must be running and authorize this
+        Sunshine executable. If the router is unavailable, controller input remains unavailable until
+        it reconnects; Sunshine does not create competing devices. Keyboard, mouse and streaming
+        remain independent. Supports buttons, axes, acceleration, gyro and two touch contacts.
+        Vibration and LED feedback are not yet forwarded. Restart Sunshine after changing this option.
+    </td></tr>
+    <tr><td>Default</td><td colspan="2">@code{}disabled@endcode</td></tr>
+    <tr><td>Example</td><td colspan="2">@code{}pcg_router = enabled@endcode</td></tr>
+</table>
+
 ### gamepad_driver
 
 <table>

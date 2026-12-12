@@ -27,7 +27,9 @@ extern "C" {
 
 // local includes
 #include "src/config.h"
+#include "src/crypto.h"
 #include "src/input.h"
+#include "src/pcg_input.h"
 #include "src/platform/virtualhid_input.h"
 #include "src/utility.h"
 #include "src/video.h"
@@ -1079,3 +1081,101 @@ TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMoni
   EXPECT_EQ(client.touch->submit_count(), touch_count);
   EXPECT_EQ(client.pen->submit_count(), pen_count);
 }
+#ifdef _WIN32
+TEST_F(InputGamepadSessionTest, PcgRouterForwardsEightSourcesAndPhysicalDisconnectWithoutNativePads) {
+  config::input.pcg_router = true;
+  input::testing::set_input_task_sink([](auto) {
+  });
+  const std::string certificate = "pcg-router-authenticated-certificate";
+  auto stream_input = input::alloc(std::make_shared<safe::mail_raw_t>(), certificate);
+  auto hash = crypto::hash(certificate);
+  std::string digest;
+  constexpr char hex[] = "0123456789abcdef";
+  for (auto byte : hash) {
+    digest += hex[byte >> 4];
+    digest += hex[byte & 15];
+  }
+  const auto source = [&](int pad) {
+    return pcg::broker_t::instance().snapshots_for_test().at(digest + ":" + std::to_string(pad));
+  };
+  const auto send = [&]<class Packet>(Packet packet, std::uint32_t magic) {
+    packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+    packet.header.magic = util::endian::little(magic);
+    std::vector<std::uint8_t> bytes(sizeof(packet));
+    std::memcpy(bytes.data(), &packet, sizeof(packet));
+    input::passthrough(stream_input, std::move(bytes));
+    input::testing::process_queued_messages(stream_input);
+  };
+  for (int pad = 0; pad < 8; ++pad) {
+    SS_CONTROLLER_ARRIVAL_PACKET arrival {};
+    arrival.controllerNumber = pad;
+    arrival.capabilities = util::endian::little<std::uint16_t>(LI_CCAP_ACCEL | LI_CCAP_GYRO);
+    send(arrival, SS_CONTROLLER_ARRIVAL_MAGIC);
+    NV_MULTI_CONTROLLER_PACKET state {};
+    state.controllerNumber = pad;
+    state.activeGamepadMask = 255;
+    state.buttonFlags = std::int16_t(0x8000);  // Signed Y must not sign-extend into paddle buttons.
+    state.buttonFlags2 = 1;
+    state.leftStickX = 1200 + pad;
+    state.leftStickY = -32768;
+    state.leftTrigger = 91;
+    send(state, MULTI_CONTROLLER_MAGIC_GEN5);
+    auto received = source(pad);
+    EXPECT_TRUE(received.present);
+    EXPECT_EQ(received.pad, pad);
+    EXPECT_EQ(received.buttons, (1U << 3) | (1U << 16));
+    EXPECT_EQ(received.sticks[0], 1200 + pad);
+    EXPECT_EQ(received.sticks[1], 32767);
+    EXPECT_EQ(received.triggers[0], 91);
+    EXPECT_EQ(context().gamepads[pad], nullptr);
+  }
+  const auto write_float = [](netfloat &target, float value) {
+    auto bits = util::endian::little(std::bit_cast<std::uint32_t>(value));
+    std::memcpy(target, &bits, sizeof(bits));
+  };
+  SS_CONTROLLER_MOTION_PACKET motion {};
+  motion.controllerNumber = 7;
+  motion.motionType = LI_MOTION_TYPE_GYRO;
+  write_float(motion.x, 180);
+  write_float(motion.y, -90);
+  write_float(motion.z, 45);
+  send(motion, SS_CONTROLLER_MOTION_MAGIC);
+  EXPECT_NEAR(source(7).gyro[0], 3.14159265F, .0001F);
+  EXPECT_NEAR(source(7).gyro[1], -1.57079633F, .0001F);
+  motion.motionType = LI_MOTION_TYPE_ACCEL;
+  write_float(motion.x, 1);
+  write_float(motion.y, 9.8F);
+  write_float(motion.z, -2);
+  send(motion, SS_CONTROLLER_MOTION_MAGIC);
+  EXPECT_EQ(source(7).sensors, 3);
+  EXPECT_FLOAT_EQ(source(7).accel[2], -2);
+  write_float(motion.x, std::numeric_limits<float>::quiet_NaN());
+  send(motion, SS_CONTROLLER_MOTION_MAGIC);
+  EXPECT_FLOAT_EQ(source(7).accel[0], 1);
+  SS_CONTROLLER_TOUCH_PACKET touch {};
+  touch.controllerNumber = 7;
+  touch.eventType = LI_TOUCH_EVENT_DOWN;
+  touch.pointerId = util::endian::little<std::uint32_t>(42);
+  write_float(touch.x, .5F);
+  write_float(touch.y, 1);
+  send(touch, SS_CONTROLLER_TOUCH_MAGIC);
+  EXPECT_TRUE(source(7).touches[0].active);
+  EXPECT_EQ(source(7).touches[0].x, 959);
+  EXPECT_EQ(source(7).touches[0].y, 943);
+  touch.eventType = LI_TOUCH_EVENT_UP;
+  send(touch, SS_CONTROLLER_TOUCH_MAGIC);
+  EXPECT_FALSE(source(7).touches[0].active);
+  NV_MULTI_CONTROLLER_PACKET disconnect {};
+  disconnect.controllerNumber = 0;
+  disconnect.activeGamepadMask = 127;
+  send(disconnect, MULTI_CONTROLLER_MAGIC_GEN5);
+  EXPECT_FALSE(source(7).present);  // The mask releases P8 even in a packet for P1.
+  EXPECT_EQ(source(7).buttons, 0);
+  EXPECT_EQ(source(7).sensors, 0);
+  EXPECT_TRUE(source(6).present);
+  input::reset(stream_input);
+  for (int pad = 0; pad < 8; ++pad) {
+    EXPECT_FALSE(source(pad).present);
+  }
+}
+#endif
